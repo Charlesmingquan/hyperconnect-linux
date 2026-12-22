@@ -58,6 +58,7 @@ echo "[1/6] Building mi-continuity-linux for aarch64..."
       exit 1
     fi
     rustup target add aarch64-unknown-linux-gnu >/dev/null 2>&1 || true
+    env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     CARGO_HTTP_PROXY="" \
     CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
@@ -160,6 +161,7 @@ chmod 0755 "$ASAR_WORK/dist-electron/vendor/ripgrep/arm64-linux/rg"
 rm -rf "$OUT_ARM64/resources/app.asar" "$OUT_ARM64/resources/app.asar.unpacked"
 npx --yes asar pack "$ASAR_WORK" "$OUT_ARM64/resources/app.asar" \
   --unpack-dir "{dist-electron/vendor,node_modules/better-sqlite3,node_modules/@img,node_modules/keytar}"
+python3 "$DIR/tools/patch-linux-tray.py" "$OUT_ARM64/resources/app.asar"
 
 echo "[5/6] Replacing ripgrep, sharp (pptx), mi-continuity-linux & scrcpy layout..."
 rm -rf "$OUT_ARM64/resources/ripgrep/x64-linux"

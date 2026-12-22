@@ -17,6 +17,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+use x509_cert::der::DecodePem;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -299,7 +300,11 @@ pub fn device_csr(identity: &DeviceIdentity, uid: &str) -> anyhow::Result<String
         .map_err(|_| anyhow::anyhow!("Invalid private signing key"))?;
     let account_hash =
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", identity.did).as_bytes()));
-    let cn = format!("lyra.{account_hash}.{}.14", identity.did);
+    let cn = format!(
+        "lyra.{account_hash}.{}.{}",
+        identity.did,
+        crate::LYRA_DEVICE_TYPE
+    );
     let mut attributes = vec![6, 3, 0x55, 4, 3];
     attributes.extend(der(0x0c, cn.as_bytes()));
     let subject = der(0x30, &der(0x31, &der(0x30, &attributes)));
@@ -345,7 +350,7 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
     let csr = device_csr(&identity, &session.user_id)?;
     private::save(&directory.join("device.csr"), csr.as_bytes())?;
     let mut body = serde_json::to_vec(
-        &json!({"did":identity.did,"deviceType":14,"csr":csr,"uniDid":"","preDid":"","preUid":0}),
+        &json!({"did":identity.did,"deviceType":crate::LYRA_DEVICE_TYPE,"csr":csr,"uniDid":"","preDid":"","preUid":0}),
     )?;
     body.push(b'\n');
     let result = api(
@@ -359,8 +364,74 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
     )
 }
 
+/// Lyra device type embedded in the currently enrolled device certificate.
+pub fn device_certificate_type(directory: &Path) -> Option<u64> {
+    let pem = std::fs::read(directory.join("device-cert.pem")).ok()?;
+    let certificate = x509_cert::Certificate::from_pem(&pem).ok()?;
+    let common_names: Vec<_> = certificate
+        .tbs_certificate
+        .subject
+        .0
+        .iter()
+        .flat_map(|name| name.0.iter())
+        .filter(|attribute| attribute.oid.to_string() == "2.5.4.3")
+        .collect();
+    if common_names.len() != 1 {
+        return None;
+    }
+    let cn = std::str::from_utf8(common_names[0].value.value()).ok()?;
+    let parts: Vec<_> = cn.split('.').collect();
+    if parts.len() == 4 && parts[0] == "lyra" {
+        parts[3].parse().ok()
+    } else {
+        None
+    }
+}
+
 pub fn read_session(path: &Path) -> anyhow::Result<Session> {
     let session: Session = serde_json::from_slice(&std::fs::read(path)?)?;
     anyhow::ensure!(session.sid == "miconnect" && !session.user_id.is_empty());
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_csr_embeds_lyra_device_type_and_cert_type_handles_missing_or_invalid() {
+        let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let identity = DeviceIdentity {
+            private_key: STANDARD.encode(key.to_bytes()),
+            did: "AQIDBA".into(),
+        };
+        let uid = "123456";
+        let csr_pem = device_csr(&identity, uid).unwrap();
+        let b64: String = csr_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let der_bytes = STANDARD.decode(b64).unwrap();
+        let account_hash =
+            URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", identity.did).as_bytes()));
+        let expected_cn = format!(
+            "lyra.{account_hash}.{}.{}",
+            identity.did,
+            crate::LYRA_DEVICE_TYPE
+        );
+        assert!(
+            der_bytes
+                .windows(expected_cn.len())
+                .any(|w| w == expected_cn.as_bytes()),
+            "expected CSR DER to contain CN {expected_cn}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("hc-acct-cert-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(device_certificate_type(&dir), None);
+        std::fs::write(dir.join("device-cert.pem"), b"not a valid pem").unwrap();
+        assert_eq!(device_certificate_type(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
