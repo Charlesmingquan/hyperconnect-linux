@@ -210,7 +210,7 @@ Linux 端通过开源 `adb` + `scrcpy` 驱动手机投屏与键鼠控制，需�
 ## 五、使用小米互传（双向文件收发）
 
 - **手机发送到电脑**：
-  1. 在手机相册、文件管理或任意应用点击 **发送 / 分享**，在小米互传列表中选择电脑端设备（协议伪装展示为你的本机互传设备，如 **「我的 MacBook」**）；
+  1. 在手机相册、文件管理或任意应用点击 **发送 / 分享**，在小米互传列表中选择电脑端设备（分享页显示为 **「我的 Linux」**）；
   2. 电脑端弹出接收提示（或在信任后自动接收），接收完成后会弹出悬浮通知，文件默认保存在 `~/Downloads/HyperConnect`；
   3. 如需更改保存路径，可前往 **设置 → 设备互联 → 小米互传 → 接收文件夹 → 更改路径**。
 - **电脑发送到手机**：
@@ -241,6 +241,8 @@ Linux 端通过开源 `adb` + `scrcpy` 驱动手机投屏与键鼠控制，需�
 1. 确认 **设置 → 设备互联 → 内容同步 → 跨设备剪贴板** 已开启。
 2. 手机端复制文字或图片后，可在电脑直接 `Ctrl + V` 粘贴；
 3. 电脑端复制文字、图片或从文件管理器复制文件后，可在手机端输入框或支持粘贴的应用中粘贴。
+
+> **Wayland 兼容性说明**：在支持 `ext-data-control-v1` 或 `wlr-data-control-unstable-v1` 协议的 Wayland 合成器（如 niri、Sway、Hyprland 等 wlroots 系桌面、KDE Plasma、COSMIC 等）上，守护进程会自动启用原生 Wayland 剪贴板后端，无需依赖 XWayland 剪贴板桥；在 X11 会话或未提供/拒绝 `data-control` 协议的合成器（如旧版 GNOME）上，会自动回退到 X11 / XWayland 后端。
 
 ---
 
@@ -314,10 +316,10 @@ Linux 端通过开源 `adb` + `scrcpy` 驱动手机投屏与键鼠控制，需�
 
 ### 4. Linux Mint Cinnamon 托盘右键空白黑条，或 KDE Plasma Wayland 等桌面托盘点击无响应？
 - Linux 版系统托盘基于 D-Bus `StatusNotifierItem` / `DBusMenu` 协议实现，与 `--ozone-platform=x11` 无关；请升级至已包含托盘修复的安装包并完全重启应用。
-- 本地打包会自动修补兼容的 Electron 运行时。直接运行前请执行 `python3 tools/patch-linux-tray.py HyperConnect_AI/resources/app.asar`（会修改该文件）。
+- 本地打包会自动运行 `tools/patch-linux-tray.py`（幂等兼容未修补、v1 与已修补的 `app.asar`）。若直接从源码目录启动尚未修补的客户端，请先执行 `python3 tools/patch-linux-tray.py HyperConnect_AI/resources/app.asar`。
 - 修复后已绑定原生 `DBusMenu`（并移除 Windows 专属 `\u2007` 空白填充与首尾多余分隔线、禁用设备名分组标题的点击行为），支持**左键点击**托盘图标切换主窗口显示/隐藏，**右键点击**打开原生系统托盘菜单（显示主窗口 / 新建对话 / 在线手机「妙享桌面」 / 发送文件 / 设置 / 退出）。
 
 ### 5. 如何查看运行日志或清理缓存？
 - **应用日志**：`~/.config/HyperConnect/logs/`（含 `main.log`、`renderer.log`、`interconnect-devices.log`、`interconnect-transfer.log`）
-- **守护进程证书与配置**：`~/.local/share/hyperconnect-continuity/`（含 `device.json`、`last-endpoints.json`、`mitalk-id.txt`、`wireless-mirror-profile.txt`）
+- **守护进程证书与配置**：`~/.local/share/hyperconnect-continuity/`（含 `device.json`、`last-endpoints.json`、`mitalk-id.txt`、`wireless-mirror-profile.txt`、`clipboard-enabled.txt`）
 - **默认接收文件目录**：`~/Downloads/HyperConnect`

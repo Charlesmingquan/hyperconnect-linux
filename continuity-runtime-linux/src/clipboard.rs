@@ -2,7 +2,10 @@
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -137,8 +140,8 @@ impl X11FileReader {
         let (_, targets_raw) = self.request_selection(self.targets_atom)?;
         let mut has_uri_list = false;
         let mut has_gnome = false;
-        for chunk in targets_raw.chunks_exact(4) {
-            let atom = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for &chunk in targets_raw.as_chunks::<4>().0 {
+            let atom = u32::from_ne_bytes(chunk);
             if atom == self.uri_list_atom {
                 has_uri_list = true;
             } else if atom == self.gnome_files_atom {
@@ -215,26 +218,95 @@ fn percent_decode(input: &str) -> Option<String> {
 }
 
 struct ClipboardState {
+    wayland: Option<crate::wayland_clipboard::WaylandClipboard>,
+    wayland_unsupported: bool,
     backend: Option<arboard::Clipboard>,
     x11_files: Option<X11FileReader>,
     change_seq: u64,
     last_digest: Option<[u8; 32]>,
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(true);
 static CLIPBOARD: OnceLock<Mutex<ClipboardState>> = OnceLock::new();
+
+fn reset_disabled_state(state: &mut ClipboardState) {
+    state.wayland = None;
+    state.last_digest = None;
+}
+
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+    if !enabled
+        && let Some(lock) = CLIPBOARD.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        reset_disabled_state(&mut guard);
+    }
+}
+
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
 
 fn state_lock() -> &'static Mutex<ClipboardState> {
     CLIPBOARD.get_or_init(|| {
         Mutex::new(ClipboardState {
-            backend: arboard::Clipboard::new().ok(),
-            x11_files: X11FileReader::new(),
+            wayland: None,
+            wayland_unsupported: false,
+            backend: None,
+            x11_files: None,
             change_seq: 0,
             last_digest: None,
         })
     })
 }
 
-fn hash_bytes(kind: u8, bytes: &[u8]) -> [u8; 32] {
+fn ensure_wayland(state: &mut ClipboardState) -> bool {
+    if let Some(wl) = state.wayland.as_ref()
+        && !wl.is_alive()
+    {
+        if wl.is_finished() {
+            eprintln!(
+                "[Continuity] Wayland data-control device finished by compositor; falling back to X11 clipboard"
+            );
+            state.wayland = None;
+            state.wayland_unsupported = true;
+        } else {
+            eprintln!("[Continuity] Wayland clipboard connection closed; reconnecting");
+            state.wayland = None;
+        }
+    }
+    if state.wayland.is_none() && !state.wayland_unsupported {
+        match crate::wayland_clipboard::WaylandClipboard::connect_env() {
+            crate::wayland_clipboard::ConnectOutcome::Connected(wl) => {
+                eprintln!("[Continuity] Using native Wayland data-control clipboard backend");
+                state.wayland = Some(wl);
+            }
+            crate::wayland_clipboard::ConnectOutcome::Unsupported => {
+                eprintln!(
+                    "[Continuity] Wayland data-control unavailable on this compositor; falling back to X11 clipboard"
+                );
+                state.wayland_unsupported = true;
+            }
+            crate::wayland_clipboard::ConnectOutcome::Unavailable => {}
+        }
+    }
+    state.wayland.is_some()
+}
+
+fn cached_to_content(content: crate::wayland_clipboard::CachedContent) -> Content {
+    match content {
+        crate::wayland_clipboard::CachedContent::Files(paths) => Content::Files(paths),
+        crate::wayland_clipboard::CachedContent::Text(text) => Content::Text(text),
+        crate::wayland_clipboard::CachedContent::Image { name, bytes } => Content::Image(Image {
+            name,
+            bytes: bytes.to_vec(),
+        }),
+        crate::wayland_clipboard::CachedContent::Unsupported => Content::Unsupported,
+    }
+}
+
+pub(crate) fn hash_bytes(kind: u8, bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update([kind]);
     h.update(bytes);
@@ -245,10 +317,86 @@ pub(crate) fn change_count() -> u64 {
     state_lock().lock().map(|g| g.change_seq).unwrap_or(0)
 }
 
-/// Poll the desktop clipboard and return updated content when changed.
-pub(crate) fn read_update(last_count: u64, initial: bool) -> Option<(u64, Content)> {
-    let mut guard = state_lock().lock().ok()?;
+pub(crate) enum ReadPoll {
+    /// Current clipboard state is not yet resolved (disabled, lock busy, no backend,
+    /// or Wayland selection read still in flight). Preserve `initial_clipboard`.
+    Pending,
+    /// Current clipboard baseline was observed with no outgoing change (includes
+    /// initial baseline seeding and empty/unsupported selection). Carries `seq` and
+    /// whether the selection was confirmed empty (`empty == true`).
+    Unchanged { seq: u64, empty: bool },
+    /// New outgoing clipboard content after initialization.
+    Updated(u64, Content),
+}
 
+fn poll_wayland_snapshot(
+    state: &mut ClipboardState,
+    poll: crate::wayland_clipboard::SnapshotPoll,
+    last_count: u64,
+    initial: bool,
+) -> ReadPoll {
+    match poll {
+        crate::wayland_clipboard::SnapshotPoll::Pending => ReadPoll::Pending,
+        crate::wayland_clipboard::SnapshotPoll::Ready(None) => {
+            state.last_digest = None;
+            ReadPoll::Unchanged {
+                seq: state.change_seq,
+                empty: true,
+            }
+        }
+        crate::wayland_clipboard::SnapshotPoll::Ready(Some(item)) => {
+            if state.last_digest == Some(item.digest) {
+                if state.change_seq != last_count && !initial {
+                    return ReadPoll::Updated(state.change_seq, cached_to_content(item.content));
+                }
+                return ReadPoll::Unchanged {
+                    seq: state.change_seq,
+                    empty: false,
+                };
+            }
+            state.last_digest = Some(item.digest);
+            if initial {
+                return ReadPoll::Unchanged {
+                    seq: state.change_seq,
+                    empty: false,
+                };
+            }
+            if !matches!(
+                item.content,
+                crate::wayland_clipboard::CachedContent::Unsupported
+            ) {
+                state.change_seq = state.change_seq.wrapping_add(1);
+            }
+            ReadPoll::Updated(state.change_seq, cached_to_content(item.content))
+        }
+    }
+}
+
+/// Poll the desktop clipboard and return updated content when changed.
+pub(crate) fn read_update(last_count: u64, initial: bool) -> ReadPoll {
+    if !is_enabled() {
+        return ReadPoll::Pending;
+    }
+    let Ok(mut guard) = state_lock().lock() else {
+        return ReadPoll::Pending;
+    };
+    if !is_enabled() {
+        reset_disabled_state(&mut guard);
+        return ReadPoll::Pending;
+    }
+
+    if ensure_wayland(&mut guard) {
+        let poll = guard
+            .wayland
+            .as_ref()
+            .expect("ensure_wayland returned true")
+            .poll_snapshot();
+        return poll_wayland_snapshot(&mut guard, poll, last_count, initial);
+    }
+
+    if guard.x11_files.is_none() {
+        guard.x11_files = X11FileReader::new();
+    }
     if let Some(paths) = guard.x11_files.as_ref().and_then(X11FileReader::read_copied_files) {
         let joined = paths
             .iter()
@@ -257,37 +405,51 @@ pub(crate) fn read_update(last_count: u64, initial: bool) -> Option<(u64, Conten
             .join("\n");
         let digest = hash_bytes(3, joined.as_bytes());
         if guard.last_digest == Some(digest) {
-            return None;
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
         }
         guard.last_digest = Some(digest);
         if initial {
-            return None;
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
         }
         guard.change_seq = guard.change_seq.wrapping_add(1);
-        return Some((guard.change_seq, Content::Files(paths)));
+        return ReadPoll::Updated(guard.change_seq, Content::Files(paths));
     }
 
     if guard.backend.is_none() {
         guard.backend = arboard::Clipboard::new().ok();
     }
-    let cb = guard.backend.as_mut()?;
+    let Some(cb) = guard.backend.as_mut() else {
+        return ReadPoll::Pending;
+    };
 
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() {
-            let digest = hash_bytes(1, text.as_bytes());
-            if guard.last_digest == Some(digest) {
-                if guard.change_seq != last_count && !initial {
-                    return Some((guard.change_seq, Content::Text(text)));
-                }
-                return None;
+    if let Ok(text) = cb.get_text()
+        && !text.is_empty()
+    {
+        let digest = hash_bytes(1, text.as_bytes());
+        if guard.last_digest == Some(digest) {
+            if guard.change_seq != last_count && !initial {
+                return ReadPoll::Updated(guard.change_seq, Content::Text(text));
             }
-            guard.last_digest = Some(digest);
-            if initial {
-                return None;
-            }
-            guard.change_seq = guard.change_seq.wrapping_add(1);
-            return Some((guard.change_seq, Content::Text(text)));
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
         }
+        guard.last_digest = Some(digest);
+        if initial {
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
+        }
+        guard.change_seq = guard.change_seq.wrapping_add(1);
+        return ReadPoll::Updated(guard.change_seq, Content::Text(text));
     }
 
     if let Ok(img) = cb.get_image() {
@@ -298,35 +460,73 @@ pub(crate) fn read_update(last_count: u64, initial: bool) -> Option<(u64, Conten
         raw_key.extend_from_slice(&sample[..sample.len().min(65536)]);
         let digest = hash_bytes(2, &raw_key);
         if guard.last_digest == Some(digest) {
-            return None;
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
         }
         guard.last_digest = Some(digest);
         if initial {
-            return None;
+            return ReadPoll::Unchanged {
+                seq: guard.change_seq,
+                empty: false,
+            };
         }
-        if let Ok(png_bytes) = encode_rgba_png(img.width, img.height, &img.bytes) {
-            if !png_bytes.is_empty() && png_bytes.len() <= MAX_IMAGE_BYTES {
-                guard.change_seq = guard.change_seq.wrapping_add(1);
-                return Some((
-                    guard.change_seq,
-                    Content::Image(Image {
-                        name: "Clipboard.png",
-                        bytes: png_bytes,
-                    }),
-                ));
-            }
+        if let Ok(png_bytes) = encode_rgba_png(img.width, img.height, &img.bytes)
+            && !png_bytes.is_empty()
+            && png_bytes.len() <= MAX_IMAGE_BYTES
+        {
+            guard.change_seq = guard.change_seq.wrapping_add(1);
+            return ReadPoll::Updated(
+                guard.change_seq,
+                Content::Image(Image {
+                    name: "Clipboard.png",
+                    bytes: png_bytes,
+                }),
+            );
         }
-        return Some((guard.change_seq, Content::Unsupported));
+        return ReadPoll::Updated(guard.change_seq, Content::Unsupported);
     }
 
-    None
+    guard.last_digest = None;
+    ReadPoll::Unchanged {
+        seq: guard.change_seq,
+        empty: true,
+    }
 }
 
 /// Write UTF-8 text received from an authenticated phone into the Linux clipboard.
 pub(crate) fn write(text: &str) -> anyhow::Result<u64> {
+    if !is_enabled() {
+        return Ok(change_count());
+    }
     let mut guard = state_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("Clipboard mutex poisoned"))?;
+    if !is_enabled() {
+        reset_disabled_state(&mut guard);
+        return Ok(guard.change_seq);
+    }
+
+    if ensure_wayland(&mut guard) {
+        let res = guard
+            .wayland
+            .as_ref()
+            .expect("ensure_wayland returned true")
+            .write_text(text);
+        match res {
+            Ok(()) => {
+                guard.last_digest = Some(hash_bytes(1, text.as_bytes()));
+                guard.change_seq = guard.change_seq.wrapping_add(1);
+                return Ok(guard.change_seq);
+            }
+            Err(err) => {
+                eprintln!("[Continuity] Wayland clipboard write failed ({err:#}); falling back to X11");
+                guard.wayland = None;
+            }
+        }
+    }
+
     if guard.backend.is_none() {
         guard.backend = Some(arboard::Clipboard::new()?);
     }
@@ -380,5 +580,124 @@ mod tests {
         assert_eq!(parsed, vec![tmp.clone()]);
         std::fs::remove_file(tmp).ok();
         assert_eq!(percent_decode("/tmp/hello%20%E4%B8%AD%E6%96%87").as_deref(), Some("/tmp/hello 中文"));
+    }
+
+    fn fresh_state() -> ClipboardState {
+        ClipboardState {
+            wayland: None,
+            wayland_unsupported: false,
+            backend: None,
+            x11_files: None,
+            change_seq: 0,
+            last_digest: None,
+        }
+    }
+
+    fn cached_text(text: &str) -> crate::wayland_clipboard::CachedItem {
+        crate::wayland_clipboard::CachedItem {
+            digest: hash_bytes(1, text.as_bytes()),
+            content: crate::wayland_clipboard::CachedContent::Text(text.to_owned()),
+        }
+    }
+
+    #[test]
+    fn wayland_initial_pending_does_not_leak_slow_preexisting_selection() {
+        let mut st = fresh_state();
+        let preexisting = cached_text("old secret");
+        let new_item = cached_text("fresh copy");
+
+        assert!(matches!(
+            poll_wayland_snapshot(
+                &mut st,
+                crate::wayland_clipboard::SnapshotPoll::Pending,
+                0,
+                true,
+            ),
+            ReadPoll::Pending
+        ));
+
+        assert!(matches!(
+            poll_wayland_snapshot(
+                &mut st,
+                crate::wayland_clipboard::SnapshotPoll::Ready(Some(preexisting.clone())),
+                0,
+                true,
+            ),
+            ReadPoll::Unchanged {
+                seq: 0,
+                empty: false
+            }
+        ));
+
+        assert!(matches!(
+            poll_wayland_snapshot(
+                &mut st,
+                crate::wayland_clipboard::SnapshotPoll::Ready(Some(preexisting)),
+                0,
+                false,
+            ),
+            ReadPoll::Unchanged {
+                seq: 0,
+                empty: false
+            }
+        ));
+
+        match poll_wayland_snapshot(
+            &mut st,
+            crate::wayland_clipboard::SnapshotPoll::Ready(Some(new_item)),
+            0,
+            false,
+        ) {
+            ReadPoll::Updated(1, Content::Text(t)) => assert_eq!(t, "fresh copy"),
+            _ => panic!("expected Updated(1, Text(\"fresh copy\"))"),
+        }
+    }
+
+    #[test]
+    fn wayland_initial_empty_selection_clears_initial_and_sends_first_copy() {
+        let mut st = fresh_state();
+        let first_copy = cached_text("first copy");
+
+        assert!(matches!(
+            poll_wayland_snapshot(
+                &mut st,
+                crate::wayland_clipboard::SnapshotPoll::Ready(None),
+                0,
+                true,
+            ),
+            ReadPoll::Unchanged {
+                seq: 0,
+                empty: true
+            }
+        ));
+
+        match poll_wayland_snapshot(
+            &mut st,
+            crate::wayland_clipboard::SnapshotPoll::Ready(Some(first_copy)),
+            0,
+            false,
+        ) {
+            ReadPoll::Updated(1, Content::Text(t)) => assert_eq!(t, "first copy"),
+            _ => panic!("expected Updated(1, Text(\"first copy\"))"),
+        }
+    }
+
+    #[test]
+    fn reset_disabled_state_drops_wayland_backend_and_digest() {
+        let mut st = fresh_state();
+        st.wayland = Some(crate::wayland_clipboard::WaylandClipboard::new_finished_for_test().unwrap());
+        st.last_digest = Some(hash_bytes(1, b"secret"));
+        reset_disabled_state(&mut st);
+        assert!(st.wayland.is_none());
+        assert!(st.last_digest.is_none());
+    }
+
+    #[test]
+    fn ensure_wayland_marks_unsupported_when_compositor_sends_finished() {
+        let mut st = fresh_state();
+        st.wayland = Some(crate::wayland_clipboard::WaylandClipboard::new_finished_for_test().unwrap());
+        assert!(!ensure_wayland(&mut st));
+        assert!(st.wayland.is_none());
+        assert!(st.wayland_unsupported);
     }
 }

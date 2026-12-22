@@ -79,7 +79,7 @@ Version:        ${PKG_VER}
 Release:        ${PKG_REL}
 Summary:        Xiaomi HyperConnect AI (小米互联服务) Linux port
 License:        PolyForm-Strict-1.0.0
-URL:            https://github.com/
+URL:            https://github.com/Noah0932/hyperconnect-linux
 AutoReqProv:    no
 Requires:       gtk3, libnotify, nss, libXScrnSaver, libXtst, xdg-utils, at-spi2-core, libdrm, mesa-libgbm, alsa-lib, libsecret, sqlite-libs
 Recommends:     scrcpy, android-tools
